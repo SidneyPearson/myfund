@@ -125,20 +125,25 @@ async function refreshFunds() {
 
         const sinaCodes = myFunds.filter(f => f.ok && f._needsSina).map(f => f.code);
         if (sinaCodes.length > 0) {
-            const response = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?codes=${sinaCodes.join(',')}`, {
-                timeoutMs: 7000,
-                signal,
-                as: 'response'
-            });
-            await FundCore.consumeNdjson(response, estimate => {
-                if (generation !== refreshGeneration) return;
-                if (estimate.error || !mergeSinaEstimate(estimate)) {
-                    partialFailure = true;
-                    return;
-                }
-                renderCurrentFunds();
-            });
-            await saveQuoteCache();
+            try {
+                const response = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?codes=${sinaCodes.join(',')}`, {
+                    timeoutMs: 7000,
+                    signal,
+                    as: 'response'
+                });
+                await FundCore.consumeNdjson(response, estimate => {
+                    if (generation !== refreshGeneration) return;
+                    if (estimate.error || !mergeSinaEstimate(estimate)) {
+                        partialFailure = true;
+                        return;
+                    }
+                    renderCurrentFunds();
+                });
+                await saveQuoteCache();
+            } catch (error) {
+                if (signal.aborted) throw error;
+                partialFailure = true;
+            }
         }
         if (generation === refreshGeneration) {
             const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
