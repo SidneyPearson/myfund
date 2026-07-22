@@ -61,24 +61,6 @@ function renderCurrentFunds() {
     document.getElementById('loading').style.display = 'none';
 }
 
-function mergeSinaEstimate(estimate) {
-    if (!estimate?.gsz) return false;
-    const updatedAt = new Date().toISOString();
-    myFunds = myFunds.map(fund => fund.code === estimate.code ? {
-        ...fund,
-        ok: true,
-        gsz: String(estimate.gsz),
-        gszzl: String(estimate.gszzl ?? ''),
-        gztime: estimate.gztime || '',
-        dwjz: estimate.dwjz == null ? fund.dwjz : String(estimate.dwjz),
-        jzrq: estimate.jzrq || fund.jzrq || '',
-        _needsSina: false,
-        _source: 'sina',
-        _updatedAt: updatedAt
-    } : fund);
-    return true;
-}
-
 async function requestBatch(codes, signal) {
     const minuteKey = Math.floor(Date.now() / 60000);
     const hosts = ['fundcomapi.tiantianfunds.com', 'fundcomapi.eastmoney.com'];
@@ -102,8 +84,9 @@ async function requestBatch(codes, signal) {
     throw lastError || new Error('Batch request failed');
 }
 
-async function requestLegacySinaEstimates(codes, signal, generation) {
+async function requestLegacySinaEstimates(codes, signal, generation, initialFunds) {
     let failures = 0;
+    let pendingFunds = initialFunds;
     await Promise.all(codes.map(async code => {
         try {
             const payload = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?code=${code}`, {
@@ -112,15 +95,16 @@ async function requestLegacySinaEstimates(codes, signal, generation) {
                 as: 'json'
             });
             const estimate = FundCore.normalizeSinaEstimate(code, payload);
-            if (generation === refreshGeneration && mergeSinaEstimate(estimate)) renderCurrentFunds();
-            else failures += 1;
+            if (generation !== refreshGeneration) return;
+            const result = FundCore.mergeEstimateIntoFunds(pendingFunds, estimate);
+            pendingFunds = result.funds;
+            if (!result.merged) failures += 1;
         } catch (error) {
             if (signal.aborted) throw error;
             failures += 1;
         }
     }));
-    await saveQuoteCache();
-    return failures;
+    return { funds: pendingFunds, failures };
 }
 
 async function refreshFunds() {
@@ -140,11 +124,9 @@ async function refreshFunds() {
     try {
         const batch = await requestBatch(codes, signal);
         if (generation !== refreshGeneration) return;
-        myFunds = FundCore.mergeBatchResult(myFunds, batch);
-        renderCurrentFunds();
-        await saveQuoteCache();
+        let pendingFunds = FundCore.mergeBatchResult(myFunds, batch);
 
-        const sinaCodes = myFunds.filter(f => f.ok && f._needsSina).map(f => f.code);
+        const sinaCodes = pendingFunds.filter(f => f.ok && f._needsSina).map(f => f.code);
         if (sinaCodes.length > 0) {
             try {
                 const response = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?codes=${sinaCodes.join(',')}`, {
@@ -154,26 +136,36 @@ async function refreshFunds() {
                 });
                 await FundCore.consumeNdjson(response, estimate => {
                     if (generation !== refreshGeneration) return;
-                    if (estimate.error || !mergeSinaEstimate(estimate)) {
+                    if (estimate.error) {
                         partialFailure = true;
                         return;
                     }
-                    renderCurrentFunds();
+                    const result = FundCore.mergeEstimateIntoFunds(pendingFunds, estimate);
+                    pendingFunds = result.funds;
+                    if (!result.merged) partialFailure = true;
                 });
-                await saveQuoteCache();
             } catch (error) {
                 if (signal.aborted) throw error;
-                partialFailure = (await requestLegacySinaEstimates(sinaCodes, signal, generation)) > 0;
+                const legacy = await requestLegacySinaEstimates(
+                    sinaCodes, signal, generation, pendingFunds
+                );
+                pendingFunds = legacy.funds;
+                partialFailure = legacy.failures > 0;
             }
         }
         if (generation === refreshGeneration) {
+            myFunds = pendingFunds;
+            await saveQuoteCache();
+            renderCurrentFunds();
             const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-            setUpdateStatus(partialFailure ? '部分估值不可用，已显示最近数据' : `已更新 ${now}`, partialFailure ? 'warn' : 'ok');
+            setUpdateStatus(
+                partialFailure ? '部分估值不可用，已保留最近可用数据' : `已更新 ${now}`,
+                partialFailure ? 'warn' : 'ok'
+            );
         }
     } catch (error) {
         if (generation !== refreshGeneration || signal.aborted) return;
         setUpdateStatus('更新失败，已显示缓存数据', 'warn');
-        renderCurrentFunds();
     }
 }
 
@@ -209,8 +201,7 @@ function renderList() {
         });
 
         // 核心数据
-        const hasTodayEstimate = item._source === 'intraday' || item._source === 'sina' ||
-            (item._source === 'cache' && (item._cachedSource === 'intraday' || item._cachedSource === 'sina'));
+        const hasTodayEstimate = FundCore.isTodayEstimate(item);
         const gszzl = parseFloat(item.gszzl || 0);
         const gsz = parseFloat(item.gsz || 0);
         const cost = parseFloat(item.cost) || 0;
@@ -624,8 +615,7 @@ function calcTotal() {
             const last = parseFloat(f.dwjz)||0;
             const cost = parseFloat(f.cost)||0;
             tAmount += cur * share;
-            const hasTodayEstimate = f._source === 'intraday' || f._source === 'sina' ||
-                (f._source === 'cache' && (f._cachedSource === 'intraday' || f._cachedSource === 'sina'));
+            const hasTodayEstimate = FundCore.isTodayEstimate(f);
             if (hasTodayEstimate) tProfitDay += (cur - last) * share;
             if(cost > 0) tProfitHold += (cur - cost) * share;
         }

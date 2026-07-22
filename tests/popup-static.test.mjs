@@ -14,10 +14,29 @@ test('extension hydrates and renders before background refresh', () => {
   assert.match(popupSource, /renderList\(\);[\s\S]*refreshFunds\(\)/);
 });
 
-test('extension consumes progressive Sina results without blocking batch render', () => {
+test('extension consumes streamed Sina results with a legacy fallback', () => {
   assert.match(popupSource, /FundCore\.consumeNdjson/);
   assert.match(popupSource, /requestLegacySinaEstimates/);
   assert.doesNotMatch(popupSource, /await fillSinaEstimates\(\)/);
+});
+
+test('extension commits one completed refresh snapshot', () => {
+  const refreshSource = popupSource.slice(
+    popupSource.indexOf('async function refreshFunds()'),
+    popupSource.indexOf('// ================== 列表渲染与拖拽')
+  );
+  const callback = refreshSource.match(
+    /await FundCore\.consumeNdjson\(response, estimate => \{([\s\S]*?)\n\s*\}\);/
+  );
+  assert.match(refreshSource, /let pendingFunds =/);
+  assert.match(refreshSource, /myFunds = pendingFunds;[\s\S]*renderCurrentFunds\(\)/);
+  assert.ok(callback, 'expected the NDJSON callback');
+  assert.doesNotMatch(callback[1], /renderCurrentFunds\(\)/);
+});
+
+test('extension uses date-aware today estimate checks', () => {
+  assert.match(popupSource, /FundCore\.isTodayEstimate\(item\)/);
+  assert.match(popupSource, /FundCore\.isTodayEstimate\(f\)/);
 });
 
 test('yesterday NAV is not rendered as today intraday performance', () => {
