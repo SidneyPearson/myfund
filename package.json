@@ -1,0 +1,8 @@
+{
+  "name": "my-funds",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test"
+  }
+}

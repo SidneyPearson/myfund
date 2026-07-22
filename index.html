@@ -8,10 +8,11 @@
     <meta http-equiv="Expires" content="0">
     <title>基金看板 Pro</title>
     
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
-    <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1"></script>
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+    <script defer src="chart.min.js"></script>
+    <script defer src="hammer.min.js"></script>
+    <script defer src="chartjs-plugin-zoom.min.js"></script>
+    <script defer src="fund-core.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
     <script>
     // 自动版本更新：localStorage 版本号不一致时强制刷新
     (function(){var v='8';if(localStorage.getItem('_fv')!==v){localStorage.setItem('_fv',v);location.reload(true)}})();
@@ -190,6 +191,7 @@
     </div>
 
     <script>
+      document.addEventListener('DOMContentLoaded', () => {
         Chart.register(ChartZoom);
         const STORAGE_KEY = 'my_fund_pro_v2';
         let myFunds = JSON.parse(localStorage.getItem(STORAGE_KEY)) || [];
@@ -580,7 +582,9 @@
                 initData();
             }
         }
+        Object.assign(window, { initData, openChart, changeRange, showEdit, closePanel, save, remove });
         initData();
+      });
     </script>
 </body>
 </html>
