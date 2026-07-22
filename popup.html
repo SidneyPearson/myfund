@@ -23,6 +23,9 @@
     .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; background: #fff; padding: 12px; border-radius: 10px; box-shadow: 0 1px 4px rgba(0,0,0,0.05); }
     .total-asset { font-size: 18px; font-weight: 800; color: #333; }
     .sub-info { font-size: 12px; color: #666; margin-top: 4px; display: flex; gap: 10px; }
+    #update_status { min-height: 16px; margin: -7px 0 5px; text-align: center; font-size: 10px; color: #999; }
+    #update_status[data-tone="ok"] { color: #188038; }
+    #update_status[data-tone="warn"] { color: #b06000; }
     
     /* 按钮样式优化：强制正圆 */
     .btn-icon { 
@@ -141,6 +144,8 @@
       <button class="btn-icon" id="refresh_btn" title="刷新数据">🔄</button>
     </div>
   </div>
+
+  <div id="update_status" aria-live="polite"></div>
 
   <div id="main_container">
     <div id="active_section" class="list-section">
