@@ -18,8 +18,14 @@ test('web page hydrates a separate quote cache before refresh', () => {
 
 test('web page consumes progressive Sina results and removes long races', () => {
   assert.match(source, /FundCore\.consumeNdjson/);
+  assert.match(source, /requestLegacySinaEstimates/);
   assert.doesNotMatch(source, /setTimeout\(\(\) => r\(myFunds\), 10000\)/);
   assert.doesNotMatch(source, /setTimeout\(\(\) => r\(myFunds\), 15000\)/);
+});
+
+test('web page does not present yesterday NAV as intraday performance', () => {
+  assert.match(source, /hasTodayEstimate/);
+  assert.match(source, /ok && hasTodayEstimate/);
 });
 
 test('drag sorting is an optional enhancement', () => {

@@ -264,6 +264,25 @@
             throw lastError || new Error('Batch request failed');
         }
 
+        async function requestLegacySinaEstimates(codes, signal, generation) {
+            let failures = 0;
+            await Promise.all(codes.map(async code => {
+                try {
+                    const payload = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?code=${code}`, {
+                        timeoutMs: 9000, signal, as: 'json'
+                    });
+                    const estimate = FundCore.normalizeSinaEstimate(code, payload);
+                    if (generation === refreshGeneration && mergeSinaEstimate(estimate)) render(myFunds);
+                    else failures += 1;
+                } catch (error) {
+                    if (signal.aborted) throw error;
+                    failures += 1;
+                }
+            }));
+            saveQuoteCache();
+            return failures;
+        }
+
         function mergeSinaEstimate(estimate) {
             if (!estimate?.gsz) return false;
             myFunds = myFunds.map(fund => fund.code === estimate.code ? {
@@ -310,7 +329,7 @@
                         saveQuoteCache();
                     } catch (error) {
                         if (signal.aborted) throw error;
-                        partialFailure = true;
+                        partialFailure = (await requestLegacySinaEstimates(sinaCodes, signal, generation)) > 0;
                     }
                 }
 
@@ -348,15 +367,17 @@
                 const gsz = parseFloat(item.gsz || 0); 
                 const marketVal = share * gsz;
                 const profitDay = share * (gsz - parseFloat(item.dwjz || 0));
+                const hasTodayEstimate = item._source === 'intraday' || item._source === 'sina' ||
+                    (item._source === 'cache' && (item._cachedSource === 'intraday' || item._cachedSource === 'sina'));
                 
                 if(share > 0) {
                     totalVal += marketVal;
-                    totalProfit += profitDay;
+                    if (hasTodayEstimate) totalProfit += profitDay;
                 }
 
                 const ok = item.ok;
                 const rate = parseFloat(item.gszzl || 0);
-                const rateClr = rate > 0 ? 'up' : (rate < 0 ? 'down' : 'flat');
+                const rateClr = !hasTodayEstimate ? 'flat' : (rate > 0 ? 'up' : (rate < 0 ? 'down' : 'flat'));
                 // 今日收益颜色：根据金额正负决定
                 const profitClr = profitDay > 0 ? 'up' : (profitDay < 0 ? 'down' : 'flat');
                 
@@ -379,14 +400,14 @@
                                 <div class="f-name">${item.name || item.code}</div>
                                 <div style="font-size:12px;color:#bbb">${item.code}${sourceLabel ? ` · ${sourceLabel}` : ''} ${isCleared ? '(已清仓)' : ''}</div>
                             </div>
-                            <div class="f-rate ${rateClr}">${ok ? sign + item.gszzl + '%' : '--'}</div>
+                            <div class="f-rate ${rateClr}">${ok && hasTodayEstimate && item.gszzl !== '' ? sign + item.gszzl + '%' : '--'}</div>
                         </div>
                         <div class="card-sub">
                             <div>
                                 ${badge}
                                 <span>市值: ${isCleared ? '--' : Math.round(marketVal)}</span>
                             </div>
-                            <div>今日: <span class="${profitClr}">${isCleared ? '--' : (profitDay>=0?'+':'') + profitDay.toFixed(1)}</span></div>
+                            <div>今日: <span class="${profitClr}">${isCleared || !hasTodayEstimate ? '--' : (profitDay>=0?'+':'') + profitDay.toFixed(1)}</span></div>
                             <div style="font-size:16px; padding:0 5px;" onclick="event.stopPropagation();showEdit(${index})">⚙</div>
                         </div>
                     </div>`;

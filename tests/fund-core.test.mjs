@@ -15,8 +15,23 @@ test('mergeBatchResult keeps official NAV and marks missing GSZ for Sina', () =>
   };
   const [fund] = mergeBatchResult(funds, response, '2026-07-22T06:00:00.000Z');
   assert.equal(fund.gsz, '1.445');
+  assert.equal(fund.gszzl, '');
+  assert.equal(fund._officialChange, '10.64');
   assert.equal(fund._needsSina, true);
   assert.equal(fund._source, 'nav');
+});
+
+test('normalizeSinaEstimate accepts the legacy full Worker payload', () => {
+  const estimate = globalThis.FundCore.normalizeSinaEstimate('162201', {
+    result: { status: { code: 0 }, data: {
+      worth: '7.0913', worth_date: '20260721',
+      networth: [{ pre_nav: '7.1654', growthrate: 0.010453, min_time: '09:35:00' }]
+    } }
+  });
+  assert.deepEqual(estimate, {
+    code: '162201', gsz: '7.1654', gszzl: '1.05', gztime: '09:35:00',
+    dwjz: '7.0913', jzrq: '20260721'
+  });
 });
 
 test('mergeBatchResult identifies intraday GSZ without Sina fallback', () => {

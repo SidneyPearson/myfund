@@ -16,7 +16,13 @@ test('extension hydrates and renders before background refresh', () => {
 
 test('extension consumes progressive Sina results without blocking batch render', () => {
   assert.match(popupSource, /FundCore\.consumeNdjson/);
+  assert.match(popupSource, /requestLegacySinaEstimates/);
   assert.doesNotMatch(popupSource, /await fillSinaEstimates\(\)/);
+});
+
+test('yesterday NAV is not rendered as today intraday performance', () => {
+  assert.match(popupSource, /hasTodayEstimate/);
+  assert.match(popupSource, /hasTodayEstimate[^\n]*\?[^\n]*profitToday/);
 });
 
 test('popup includes an update status element', () => {

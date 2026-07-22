@@ -102,6 +102,27 @@ async function requestBatch(codes, signal) {
     throw lastError || new Error('Batch request failed');
 }
 
+async function requestLegacySinaEstimates(codes, signal, generation) {
+    let failures = 0;
+    await Promise.all(codes.map(async code => {
+        try {
+            const payload = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?code=${code}`, {
+                timeoutMs: 9000,
+                signal,
+                as: 'json'
+            });
+            const estimate = FundCore.normalizeSinaEstimate(code, payload);
+            if (generation === refreshGeneration && mergeSinaEstimate(estimate)) renderCurrentFunds();
+            else failures += 1;
+        } catch (error) {
+            if (signal.aborted) throw error;
+            failures += 1;
+        }
+    }));
+    await saveQuoteCache();
+    return failures;
+}
+
 async function refreshFunds() {
     if (myFunds.length === 0) {
         return;
@@ -142,7 +163,7 @@ async function refreshFunds() {
                 await saveQuoteCache();
             } catch (error) {
                 if (signal.aborted) throw error;
-                partialFailure = true;
+                partialFailure = (await requestLegacySinaEstimates(sinaCodes, signal, generation)) > 0;
             }
         }
         if (generation === refreshGeneration) {
@@ -188,13 +209,15 @@ function renderList() {
         });
 
         // 核心数据
+        const hasTodayEstimate = item._source === 'intraday' || item._source === 'sina' ||
+            (item._source === 'cache' && (item._cachedSource === 'intraday' || item._cachedSource === 'sina'));
         const gszzl = parseFloat(item.gszzl || 0);
         const gsz = parseFloat(item.gsz || 0);
         const cost = parseFloat(item.cost) || 0;
         const profitToday = (gsz - parseFloat(item.dwjz || 0)) * share;
         const profitTotal = (gsz - cost) * share;
         
-        const clr = gszzl >= 0 ? 'up' : 'down';
+        const clr = !hasTodayEstimate ? 'flat' : (gszzl >= 0 ? 'up' : 'down');
         const sign = gszzl >= 0 ? '+' : '';
 
         // === 提醒逻辑 ===
@@ -224,14 +247,14 @@ function renderList() {
                         <span class="fund-code">${item.code}${sourceLabel ? ` · ${sourceLabel}` : ''}</span>
                     </div>
                 </div>
-                <div class="fund-rate ${clr}">${item.ok ? sign + item.gszzl + '%' : '--'}</div>
+                <div class="fund-rate ${clr}">${item.ok && hasTodayEstimate && item.gszzl !== '' ? sign + item.gszzl + '%' : '--'}</div>
             </div>
             <div class="card-detail">
                 <div style="display:flex; align-items:center">
                     ${alertHtml}
                     <span>持有: ${isCleared ? '0' : share}</span>
                 </div>
-                <div>今日: <span class="${clr}">${!isCleared ? profitToday.toFixed(2) : '--'}</span></div>
+                <div>今日: <span class="${clr}">${hasTodayEstimate && !isCleared ? profitToday.toFixed(2) : '--'}</span></div>
                 <div class="edit-trigger" style="text-decoration:underline; cursor:pointer">⚙ 配置</div>
             </div>
         `;
@@ -601,7 +624,9 @@ function calcTotal() {
             const last = parseFloat(f.dwjz)||0;
             const cost = parseFloat(f.cost)||0;
             tAmount += cur * share;
-            tProfitDay += (cur - last) * share;
+            const hasTodayEstimate = f._source === 'intraday' || f._source === 'sina' ||
+                (f._source === 'cache' && (f._cachedSource === 'intraday' || f._cachedSource === 'sina'));
+            if (hasTodayEstimate) tProfitDay += (cur - last) * share;
             if(cost > 0) tProfitHold += (cur - cost) * share;
         }
     });

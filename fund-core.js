@@ -20,15 +20,43 @@
         name: fund.name || item.SHORTNAME || '',
         fundcode: fund.code,
         gsz: hasEstimate ? String(item.GSZ) : nav,
-        gszzl: hasEstimate ? String(item.GSZZL ?? '') : String(item.NAVCHGRT ?? ''),
+        gszzl: hasEstimate ? String(item.GSZZL ?? '') : '',
         gztime: item.GZTIME || '',
         dwjz: nav,
         jzrq: item.PDATE || '',
         _needsSina: !hasEstimate,
+        _officialChange: hasEstimate ? '' : String(item.NAVCHGRT ?? ''),
         _source: hasEstimate ? 'intraday' : 'nav',
         _updatedAt: updatedAt
       };
     });
+  }
+
+  function normalizeSinaEstimate(code, payload) {
+    if (payload?.gsz) {
+      return {
+        code,
+        gsz: String(payload.gsz),
+        gszzl: String(payload.gszzl ?? ''),
+        gztime: payload.gztime || '',
+        dwjz: payload.dwjz == null ? '' : String(payload.dwjz),
+        jzrq: payload.jzrq || ''
+      };
+    }
+
+    if (payload?.result?.status?.code !== 0) return null;
+    const data = payload.result.data;
+    const latest = Array.isArray(data?.networth) ? data.networth.at(-1) : null;
+    if (!latest?.pre_nav) return null;
+    const growthRate = Number.parseFloat(latest.growthrate);
+    return {
+      code,
+      gsz: String(latest.pre_nav),
+      gszzl: Number.isFinite(growthRate) ? (growthRate * 100).toFixed(2) : '',
+      gztime: latest.min_time || '',
+      dwjz: data.worth == null ? '' : String(data.worth),
+      jzrq: data.worth_date || ''
+    };
   }
 
   async function fetchWithTimeout(url, options = {}) {
@@ -95,6 +123,7 @@
 
   global.FundCore = Object.freeze({
     mergeBatchResult,
+    normalizeSinaEstimate,
     fetchWithTimeout,
     consumeNdjson,
     dayKey,
