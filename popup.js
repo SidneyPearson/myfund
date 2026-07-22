@@ -279,6 +279,24 @@ function handleDragEnd() {
 
 // ================== 图表核心功能 ==================
 
+async function loadTrendData(code) {
+    const cacheKey = FundCore.trendCacheKey(code);
+    const cached = await chrome.storage.local.get([cacheKey]);
+    if (Array.isArray(cached[cacheKey]) && cached[cacheKey].length > 0) return cached[cacheKey];
+
+    const url = `https://fund.eastmoney.com/pingzhongdata/${code}.js`;
+    const text = await FundCore.fetchWithTimeout(url, { timeoutMs: 5000, as: 'text' });
+    const match = text.match(/var Data_netWorthTrend = (\[.*?\]);/);
+    if (!match) throw new Error('Trend data not found');
+
+    const data = JSON.parse(match[1]);
+    const allStored = await chrome.storage.local.get(null);
+    const oldKeys = Object.keys(allStored).filter(key => key.startsWith(`fund_trend:${code}:`) && key !== cacheKey);
+    if (oldKeys.length > 0) await chrome.storage.local.remove(oldKeys);
+    await chrome.storage.local.set({ [cacheKey]: data });
+    return data;
+}
+
 async function showChart(fund) {
     currentFundConfig = fund; // 这里包含了最新的 gsz
     const panel = document.getElementById('chart_panel');
@@ -292,14 +310,9 @@ async function showChart(fund) {
 
     setActiveTimeBtn('1y');
 
-    const url = `http://fund.eastmoney.com/pingzhongdata/${fund.code}.js?t=${Date.now()}`;
     try {
-        const text = await fetchWithTimeout(url, 5000);
-        const match = text.match(/var Data_netWorthTrend = (\[.*?\]);/);
-        if (match) {
-            currentChartData = JSON.parse(match[1]);
-            updateChartRange('1y');
-        }
+        currentChartData = await loadTrendData(fund.code);
+        updateChartRange('1y');
     } catch (e) {
         alert("图表数据获取失败，可能是网络原因");
     }

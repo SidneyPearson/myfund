@@ -430,18 +430,44 @@
         }
 
         function fetchTrendJsonp(code) {
+            const cacheKey = FundCore.trendCacheKey(code);
+            const cached = localStorage.getItem(cacheKey);
+            if (cached) {
+                try {
+                    const parsed = JSON.parse(cached);
+                    if (Array.isArray(parsed) && parsed.length > 0) return Promise.resolve(parsed);
+                } catch (error) {
+                    localStorage.removeItem(cacheKey);
+                }
+            }
+
             return new Promise((resolve, reject) => {
                 const script = document.createElement('script');
-                script.src = `https://fund.eastmoney.com/pingzhongdata/${code}.js?t=${Date.now()}`;
+                const cleanup = () => script.remove();
+                script.src = `https://fund.eastmoney.com/pingzhongdata/${code}.js`;
                 script.onload = () => {
                     if (typeof Data_netWorthTrend !== 'undefined') {
                         const data = Data_netWorthTrend;
                         delete window.Data_netWorthTrend;
-                        document.body.removeChild(script);
+                        try {
+                            Object.keys(localStorage)
+                                .filter(key => key.startsWith(`fund_trend:${code}:`) && key !== cacheKey)
+                                .forEach(key => localStorage.removeItem(key));
+                            localStorage.setItem(cacheKey, JSON.stringify(data));
+                        } catch (error) {
+                            // Storage quota errors should not prevent chart rendering.
+                        }
+                        cleanup();
                         resolve(data);
-                    } else { reject('No Data'); }
+                    } else {
+                        cleanup();
+                        reject(new Error('No trend data'));
+                    }
                 };
-                script.onerror = () => reject('Load Error');
+                script.onerror = () => {
+                    cleanup();
+                    reject(new Error('Trend load failed'));
+                };
                 document.body.appendChild(script);
             });
         }
@@ -468,8 +494,9 @@
         }
 
         function changeRange(type) {
-            document.querySelectorAll('.time-tab').forEach(t => t.classList.remove('active'));
-            event.target.classList.add('active');
+            document.querySelectorAll('.time-tab').forEach(tab => {
+                tab.classList.toggle('active', tab.getAttribute('onclick')?.includes(`'${type}'`));
+            });
             let count = currentChartData.length;
             if (type === '1m') count = 22;
             if (type === '3m') count = 66;
