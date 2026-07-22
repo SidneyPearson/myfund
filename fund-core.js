@@ -13,23 +13,47 @@
       const nav = item.NAV !== null && item.NAV !== undefined
         ? String(item.NAV)
         : fund.dwjz || '';
+      const keepTodayEstimate = !hasEstimate && isTodayEstimate(fund, new Date(updatedAt));
 
       return {
         ...fund,
         ok: true,
         name: fund.name || item.SHORTNAME || '',
         fundcode: fund.code,
-        gsz: hasEstimate ? String(item.GSZ) : nav,
-        gszzl: hasEstimate ? String(item.GSZZL ?? '') : '',
-        gztime: item.GZTIME || '',
+        gsz: hasEstimate ? String(item.GSZ) : keepTodayEstimate ? fund.gsz : nav,
+        gszzl: hasEstimate ? String(item.GSZZL ?? '') : keepTodayEstimate ? fund.gszzl : '',
+        gztime: hasEstimate ? item.GZTIME || '' : keepTodayEstimate ? fund.gztime || '' : '',
         dwjz: nav,
         jzrq: item.PDATE || '',
         _needsSina: !hasEstimate,
         _officialChange: hasEstimate ? '' : String(item.NAVCHGRT ?? ''),
-        _source: hasEstimate ? 'intraday' : 'nav',
-        _updatedAt: updatedAt
+        _cachedSource: keepTodayEstimate ? fund._cachedSource : undefined,
+        _source: hasEstimate ? 'intraday' : keepTodayEstimate ? fund._source : 'nav',
+        _updatedAt: keepTodayEstimate ? fund._updatedAt : updatedAt
       };
     });
+  }
+
+  function mergeEstimateIntoFunds(funds, estimate, updatedAt = new Date().toISOString()) {
+    if (!estimate?.code || !estimate?.gsz) return { funds, merged: false };
+    if (!funds.some(fund => fund.code === estimate.code)) return { funds, merged: false };
+
+    return {
+      merged: true,
+      funds: funds.map(fund => fund.code === estimate.code ? {
+        ...fund,
+        ok: true,
+        gsz: String(estimate.gsz),
+        gszzl: String(estimate.gszzl ?? ''),
+        gztime: estimate.gztime || '',
+        dwjz: estimate.dwjz == null ? fund.dwjz : String(estimate.dwjz),
+        jzrq: estimate.jzrq || fund.jzrq || '',
+        _needsSina: false,
+        _cachedSource: undefined,
+        _source: 'sina',
+        _updatedAt: updatedAt
+      } : fund)
+    };
   }
 
   function normalizeSinaEstimate(code, payload) {
@@ -117,16 +141,34 @@
     return `${year}-${month}-${day}`;
   }
 
+  function isSameLocalDay(value, now = new Date()) {
+    const date = value instanceof Date ? value : new Date(value);
+    if (Number.isNaN(date.getTime())) return false;
+    return dayKey(date) === dayKey(now);
+  }
+
+  function estimateSource(fund) {
+    return fund?._source === 'cache' ? fund._cachedSource : fund?._source;
+  }
+
+  function isTodayEstimate(fund, now = new Date()) {
+    const source = estimateSource(fund);
+    return (source === 'intraday' || source === 'sina') &&
+      isSameLocalDay(fund?._updatedAt, now);
+  }
+
   function trendCacheKey(code, date = new Date()) {
     return `fund_trend:${code}:${dayKey(date)}`;
   }
 
   global.FundCore = Object.freeze({
     mergeBatchResult,
+    mergeEstimateIntoFunds,
     normalizeSinaEstimate,
     fetchWithTimeout,
     consumeNdjson,
     dayKey,
+    isTodayEstimate,
     trendCacheKey
   });
 })(globalThis);

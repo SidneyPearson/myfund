@@ -2,7 +2,23 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import '../fund-core.js';
 
-const { mergeBatchResult, consumeNdjson, trendCacheKey } = globalThis.FundCore || {};
+const {
+  mergeBatchResult,
+  mergeEstimateIntoFunds,
+  isTodayEstimate,
+  consumeNdjson,
+  trendCacheKey
+} = globalThis.FundCore || {};
+
+function navOnlyBatch(code, nav) {
+  return {
+    success: true,
+    data: [{
+      FCODE: code, SHORTNAME: '测试基金', GSZ: null, GSZZL: null,
+      GZTIME: null, NAV: nav, PDATE: '2026-07-21', NAVCHGRT: -1
+    }]
+  };
+}
 
 test('mergeBatchResult keeps official NAV and marks missing GSZ for Sina', () => {
   const funds = [{ code: '000001', name: 'cached', gsz: '1.20', _source: 'cache' }];
@@ -45,6 +61,52 @@ test('mergeBatchResult identifies intraday GSZ without Sina fallback', () => {
   }, '2026-07-22T06:00:00.000Z');
   assert.equal(fund._needsSina, false);
   assert.equal(fund._source, 'intraday');
+});
+
+test('batch NAV does not replace a same-day Sina estimate', () => {
+  const now = '2026-07-22T06:40:00.000Z';
+  const funds = [{
+    code: '162201', gsz: '6.7410', gszzl: '-4.94', dwjz: '7.0913',
+    _source: 'sina', _updatedAt: now
+  }];
+  const [fund] = mergeBatchResult(funds, navOnlyBatch('162201', '7.0913'), now);
+  assert.equal(fund.gsz, '6.7410');
+  assert.equal(fund._source, 'sina');
+  assert.equal(fund._needsSina, true);
+});
+
+test('overnight estimate falls back to official NAV', () => {
+  const funds = [{
+    code: '162201', gsz: '7.60', gszzl: '1.20',
+    _source: 'cache', _cachedSource: 'sina',
+    _updatedAt: '2026-07-21T06:40:00.000Z'
+  }];
+  const [fund] = mergeBatchResult(
+    funds,
+    navOnlyBatch('162201', '7.0913'),
+    '2026-07-22T06:40:00.000Z'
+  );
+  assert.equal(fund.gsz, '7.0913');
+  assert.equal(fund.gszzl, '');
+  assert.equal(fund._source, 'nav');
+});
+
+test('isTodayEstimate rejects an overnight cache', () => {
+  assert.equal(isTodayEstimate?.({
+    _source: 'cache', _cachedSource: 'sina',
+    _updatedAt: '2026-07-21T23:59:00+08:00'
+  }, new Date('2026-07-22T00:01:00+08:00')), false);
+});
+
+test('mergeEstimateIntoFunds updates only the matching fund', () => {
+  const result = mergeEstimateIntoFunds?.(
+    [{ code: '162201', dwjz: '7.0913' }, { code: '000001', gsz: '1.4' }],
+    { code: '162201', gsz: '6.7410', gszzl: '-4.94' },
+    '2026-07-22T06:40:00.000Z'
+  );
+  assert.equal(result?.merged, true);
+  assert.equal(result?.funds[0]._source, 'sina');
+  assert.equal(result?.funds[1].gsz, '1.4');
 });
 
 test('consumeNdjson emits split lines as they arrive', async () => {
