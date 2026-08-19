@@ -3,6 +3,14 @@ let chartInstance = null;
 let currentChartData = []; // 暂存当前基金的完整历史数据
 let currentFundConfig = null; // 当前正在查看的基金配置
 let draggedItemIndex = null; // 拖拽索引
+let refreshController = null;
+let refreshGeneration = 0;
+
+const QUOTE_CACHE_KEY = 'fund_quote_cache_v1';
+const SINA_ESTIMATE_API = 'https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/FdFundService.getEstimateNetworthPic';
+const TENCENT_QUOTE_API = 'https://qt.gtimg.cn/q=';
+const EASTMONEY_QUOTE_API = 'https://push2.eastmoney.com/api/qt/ulist.np/get';
+const BATCH_FIELDS = 'FCODE,SHORTNAME,GSZZL,GZTIME,GSZ,NAV,PDATE,NAVCHGRT';
 
 // 注册插件
 if (window.Chart && window.ChartZoom) Chart.register(ChartZoom);
@@ -15,141 +23,170 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function initApp() {
     setupEvents(); // 绑定静态按钮事件
-    const store = await chrome.storage.local.get(['funds']);
-    myFunds = store.funds || [];
-    fetchData();
-}
+    const store = await chrome.storage.local.get(['funds', QUOTE_CACHE_KEY]);
+    myFunds = hydrateQuoteCache(store.funds || [], store[QUOTE_CACHE_KEY] || {});
+    document.getElementById('loading').style.display = 'none';
 
-async function fetchData() {
     if (myFunds.length === 0) {
-        document.getElementById('loading').style.display = 'none';
-        document.getElementById('main_container').innerHTML = '<div style="text-align:center;color:#999;margin-top:50px">点击右上角 ➕ 添加第一支基金</div>';
+        document.getElementById('active_section').innerHTML = '<div style="text-align:center;color:#999;margin-top:50px">点击右上角 ➕ 添加第一支基金</div>';
         return;
     }
 
-    // 新 API：批量查询，一次请求拿所有基金数据
-    const codes = myFunds.map(f => f.code).join(',');
-    const fields = 'FCODE,SHORTNAME,GSZZL,GZTIME,GSZ,NAV,PDATE,NAVCHGRT';
-    const url = `https://fundcomapi.tiantianfunds.com/mm/newCore/FundValuationLast?FCODES=${codes}&FIELDS=${fields}&t=${Date.now()}`;
+    renderList();
+    calcTotal();
+    refreshFunds();
+}
 
-    try {
-        const text = await fetchWithTimeout(url, 8000);
-        const resp = JSON.parse(text);
-        applyBatchResult(resp);
-    } catch (e) {
-        try {
-            const url2 = `https://fundcomapi.eastmoney.com/mm/newCore/FundValuationLast?FCODES=${codes}&FIELDS=${fields}&t=${Date.now()}`;
-            const text2 = await fetchWithTimeout(url2, 8000);
-            const resp2 = JSON.parse(text2);
-            applyBatchResult(resp2);
-        } catch (e2) {
-            myFunds = myFunds.map(f => ({ ...f, ok: false }));
-        }
-    }
+function hydrateQuoteCache(funds, cache) {
+    return funds.map(fund => {
+        const quote = cache[fund.code];
+        if (!quote) return fund;
+        return {
+            ...fund,
+            ...quote,
+            name: fund.name || quote.name || '',
+            _cachedSource: quote._source,
+            _source: 'cache'
+        };
+    });
+}
 
-    // 主动型基金用新浪接口补实时盘中估值
-    await fillSinaEstimates();
+function setUpdateStatus(text, tone = '') {
+    const el = document.getElementById('update_status');
+    el.textContent = text;
+    el.dataset.tone = tone;
+}
 
+function renderCurrentFunds() {
     renderList();
     calcTotal();
     document.getElementById('loading').style.display = 'none';
 }
 
-function applyBatchResult(resp) {
-    if (resp.success && resp.data) {
-        const apiMap = {};
-        resp.data.forEach(item => { apiMap[item.FCODE] = item; });
-        myFunds = myFunds.map(f => {
-            const api = apiMap[f.code];
-            if (!api) return { ...f, ok: false };
-            const gszVal = api.GSZ;
-            const navVal = api.NAV;
-            const navchg = api.NAVCHGRT;
-            // 主动型基金无盘中估值：用净值做 gsz，反推昨日净值做 dwjz
-            let gszStr = '', dwjzStr = '';
-            if (gszVal !== null) {
-                gszStr = String(gszVal);
-                dwjzStr = navVal !== null ? String(navVal) : '';
-            } else if (navVal !== null) {
-                gszStr = String(navVal);
-                if (navchg !== null && navchg !== 0) {
-                    dwjzStr = String(navVal / (1 + navchg / 100));
-                } else {
-                    dwjzStr = String(navVal);
-                }
-            }
-            return {
-                ...f, ok: true,
-                name: f.name || api.SHORTNAME || '',
-                fundcode: f.code,
-                gsz: gszStr,
-                gszzl: gszVal !== null ? String(api.GSZZL) : (navchg !== null ? String(navchg) : ''),
-                gztime: api.GZTIME || '',
-                dwjz: dwjzStr,
-                jzrq: api.PDATE || '',
-                _active: gszVal === null  // 标记主动型基金，需要新浪估值
-            };
+async function requestBatch(codes, signal) {
+    const minuteKey = Math.floor(Date.now() / 60000);
+    const hosts = ['fundcomapi.tiantianfunds.com', 'fundcomapi.eastmoney.com'];
+    const attempts = hosts.map(async host => {
+        const url = `https://${host}/mm/newCore/FundValuationLast?FCODES=${codes}&FIELDS=${BATCH_FIELDS}&t=${minuteKey}`;
+        const response = await FundCore.fetchWithTimeout(url, {
+            timeoutMs: 3500,
+            signal,
+            as: 'json'
         });
-    } else {
-        myFunds = myFunds.map(f => ({ ...f, ok: false }));
-    }
-}
-
-// ================== 工具函数 ==================
-
-function fetchWithTimeout(url, ms = 8000) {
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), ms);
-    return fetch(url, { signal: controller.signal }).then(r => r.text());
-}
-
-// Cloudflare Worker 代理新浪估值 API（扩展和网页版通用）
-const SINA_PROXY = 'https://myfund-sina.laidou-api.workers.dev';
-
-function fetchSina(code) {
-    const controller = new AbortController();
-    setTimeout(() => controller.abort(), 8000);
-    return fetch(`${SINA_PROXY}/?code=${code}`, {
-        signal: controller.signal
-    }).then(r => r.json());
-}
-
-async function fillSinaEstimates() {
-    const needSina = myFunds.filter(f => f.ok && f._active);
-    if (needSina.length === 0) return;
-
-    const tasks = needSina.map(f =>
-        fetchSina(f.code).then(d => {
-            if (d.result?.status?.code === 0) {
-                const data = d.result.data;
-                const nw = data.networth;
-                if (nw && nw.length > 0) {
-                    const latest = nw[nw.length - 1];
-                    return {
-                        code: f.code,
-                        gsz: latest.pre_nav,
-                        gszzl: (parseFloat(latest.growthrate) * 100).toFixed(2),
-                        gztime: latest.min_time,
-                        dwjz: data.worth,        // 新浪的昨日净值
-                        jzrq: data.worth_date     // 新浪的净值日期
-                    };
-                }
-            }
-            return { code: f.code };
-        }).catch(() => ({ code: f.code }))
-    );
-
-    const results = await Promise.all(tasks);
-    const map = {};
-    results.forEach(r => { map[r.code] = r; });
-
-    myFunds = myFunds.map(f => {
-        const s = map[f.code];
-        if (s && s.gsz) {
-            return { ...f, gsz: s.gsz, gszzl: s.gszzl, gztime: s.gztime, dwjz: s.dwjz, jzrq: s.jzrq };
+        if (!response?.success || !Array.isArray(response.data)) {
+            throw new Error('Invalid batch response');
         }
-        return f;
+        return response;
     });
+
+    return Promise.any(attempts);
+}
+
+async function requestDirectSinaEstimates(codes, signal, generation, initialFunds) {
+    let failures = 0;
+    let pendingFunds = initialFunds;
+    await Promise.all(codes.map(async code => {
+        try {
+            const payload = await FundCore.fetchWithTimeout(`${SINA_ESTIMATE_API}?symbol=${code}`, {
+                timeoutMs: 5000,
+                signal,
+                as: 'json'
+            });
+            const estimate = FundCore.normalizeSinaEstimate(code, payload);
+            if (generation !== refreshGeneration) return;
+            const result = FundCore.mergeEstimateIntoFunds(pendingFunds, estimate);
+            pendingFunds = result.funds;
+            if (!result.merged) failures += 1;
+        } catch (error) {
+            if (signal.aborted) throw error;
+            failures += 1;
+        }
+    }));
+    return { funds: pendingFunds, failures };
+}
+
+async function requestExchangeQuotes(codes, signal) {
+    if (codes.length === 0) return [];
+
+    const tencentSymbols = codes.map(code => `${FundCore.exchangeMarket(code)}${code}`).join(',');
+    const eastmoneySymbols = codes.map(code => {
+        const market = FundCore.exchangeMarket(code) === 'sh' ? '1' : '0';
+        return `${market}.${code}`;
+    }).join(',');
+
+    const attempts = [
+        FundCore.fetchWithTimeout(`${TENCENT_QUOTE_API}${tencentSymbols}`, {
+            timeoutMs: 2500,
+            signal,
+            as: 'text'
+        }).then(payload => FundCore.parseTencentQuotes(payload)),
+        FundCore.fetchWithTimeout(
+            `${EASTMONEY_QUOTE_API}?fltt=2&invt=2&secids=${eastmoneySymbols}&fields=f2,f3,f12,f14,f18,f124`,
+            { timeoutMs: 2500, signal, as: 'json' }
+        ).then(payload => FundCore.normalizeEastmoneyExchangeQuotes(payload))
+    ].map(attempt => attempt.then(quotes => {
+        if (!Array.isArray(quotes) || quotes.length === 0) throw new Error('No exchange quotes');
+        return quotes;
+    }));
+
+    return Promise.any(attempts);
+}
+
+async function refreshFunds() {
+    if (myFunds.length === 0) {
+        return;
+    }
+
+    refreshController?.abort();
+    refreshController = new AbortController();
+    const { signal } = refreshController;
+    const generation = ++refreshGeneration;
+    setUpdateStatus('正在更新…');
+
+    const quoteFunds = myFunds.filter(fund => /^\d{6}$/.test(fund.code));
+    const quoteCodes = new Set(quoteFunds.map(fund => fund.code));
+    const codes = quoteFunds.map(f => f.code).join(',');
+    const exchangeCodes = quoteFunds
+        .map(fund => fund.code)
+        .filter(code => FundCore.exchangeMarket(code));
+    const exchangePromise = requestExchangeQuotes(exchangeCodes, signal).catch(() => []);
+    let partialFailure = false;
+
+    try {
+        const batch = await requestBatch(codes, signal);
+        if (generation !== refreshGeneration) return;
+        const refreshedFunds = FundCore.mergeBatchResult(quoteFunds, batch);
+        const refreshedByCode = new Map(refreshedFunds.map(fund => [fund.code, fund]));
+        let pendingFunds = myFunds.map(fund => refreshedByCode.get(fund.code) || fund);
+
+        const exchangeQuotes = await exchangePromise;
+        if (generation !== refreshGeneration) return;
+        pendingFunds = FundCore.mergeExchangeQuotes(pendingFunds, exchangeQuotes);
+
+        const sinaCodes = pendingFunds
+            .filter(f => quoteCodes.has(f.code) && f.ok && f._needsSina)
+            .map(f => f.code);
+        if (sinaCodes.length > 0) {
+            const direct = await requestDirectSinaEstimates(
+                sinaCodes, signal, generation, pendingFunds
+            );
+            pendingFunds = direct.funds;
+            partialFailure = direct.failures > 0;
+        }
+        if (generation === refreshGeneration) {
+            myFunds = pendingFunds;
+            await saveQuoteCache();
+            renderCurrentFunds();
+            const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+            setUpdateStatus(
+                partialFailure ? '部分估值不可用，已保留最近可用数据' : `已更新 ${now}`,
+                partialFailure ? 'warn' : 'ok'
+            );
+        }
+    } catch (error) {
+        if (generation !== refreshGeneration || signal.aborted) return;
+        setUpdateStatus('更新失败，已显示缓存数据', 'warn');
+    }
 }
 
 // ================== 列表渲染与拖拽 ==================
@@ -184,13 +221,14 @@ function renderList() {
         });
 
         // 核心数据
+        const hasTodayEstimate = FundCore.isTodayEstimate(item);
         const gszzl = parseFloat(item.gszzl || 0);
         const gsz = parseFloat(item.gsz || 0);
         const cost = parseFloat(item.cost) || 0;
-        const profitToday = (gsz - parseFloat(item.dwjz || 0)) * share;
+        const profitToday = FundCore.estimateDayProfit(item, share);
         const profitTotal = (gsz - cost) * share;
         
-        const clr = gszzl >= 0 ? 'up' : 'down';
+        const clr = !hasTodayEstimate ? 'flat' : (gszzl >= 0 ? 'up' : 'down');
         const sign = gszzl >= 0 ? '+' : '';
 
         // === 提醒逻辑 ===
@@ -207,23 +245,35 @@ function renderList() {
             }
         }
 
+        const effectiveSource = item._source === 'cache' ? item._cachedSource : item._source;
+        const sourceLabel = (() => {
+            switch (effectiveSource) {
+                case 'exchange': return '场内行情';
+                case 'official': return '正式净值';
+                case 'intraday':
+                case 'sina': return '盘中估值';
+                case 'nav': return '昨日净值';
+                default: return item._source === 'cache' ? '缓存' : '';
+            }
+        })();
+
         card.innerHTML = `
             <div class="card-row">
                 <div style="display:flex; align-items:center">
                     ${!isCleared ? '<span class="drag-handle">::</span>' : ''}
                     <div>
                         <div class="fund-name">${item.name || item.code}</div>
-                        <span class="fund-code">${item.code}</span>
+                        <span class="fund-code">${item.code}${sourceLabel ? ` · ${sourceLabel}` : ''}</span>
                     </div>
                 </div>
-                <div class="fund-rate ${clr}">${item.ok ? sign + item.gszzl + '%' : '--'}</div>
+                <div class="fund-rate ${clr}">${item.ok && hasTodayEstimate && item.gszzl !== '' ? sign + item.gszzl + '%' : '--'}</div>
             </div>
             <div class="card-detail">
                 <div style="display:flex; align-items:center">
                     ${alertHtml}
                     <span>持有: ${isCleared ? '0' : share}</span>
                 </div>
-                <div>今日: <span class="${clr}">${!isCleared ? profitToday.toFixed(2) : '--'}</span></div>
+                <div>今日: <span class="${clr}">${hasTodayEstimate && !isCleared ? profitToday.toFixed(2) : '--'}</span></div>
                 <div class="edit-trigger" style="text-decoration:underline; cursor:pointer">⚙ 配置</div>
             </div>
         `;
@@ -276,6 +326,24 @@ function handleDragEnd() {
 
 // ================== 图表核心功能 ==================
 
+async function loadTrendData(code) {
+    const cacheKey = FundCore.trendCacheKey(code);
+    const cached = await chrome.storage.local.get([cacheKey]);
+    if (Array.isArray(cached[cacheKey]) && cached[cacheKey].length > 0) return cached[cacheKey];
+
+    const url = `https://fund.eastmoney.com/pingzhongdata/${code}.js`;
+    const text = await FundCore.fetchWithTimeout(url, { timeoutMs: 5000, as: 'text' });
+    const match = text.match(/var Data_netWorthTrend = (\[.*?\]);/);
+    if (!match) throw new Error('Trend data not found');
+
+    const data = JSON.parse(match[1]);
+    const allStored = await chrome.storage.local.get(null);
+    const oldKeys = Object.keys(allStored).filter(key => key.startsWith(`fund_trend:${code}:`) && key !== cacheKey);
+    if (oldKeys.length > 0) await chrome.storage.local.remove(oldKeys);
+    await chrome.storage.local.set({ [cacheKey]: data });
+    return data;
+}
+
 async function showChart(fund) {
     currentFundConfig = fund; // 这里包含了最新的 gsz
     const panel = document.getElementById('chart_panel');
@@ -289,14 +357,9 @@ async function showChart(fund) {
 
     setActiveTimeBtn('1y');
 
-    const url = `http://fund.eastmoney.com/pingzhongdata/${fund.code}.js?t=${Date.now()}`;
     try {
-        const text = await fetchWithTimeout(url, 5000);
-        const match = text.match(/var Data_netWorthTrend = (\[.*?\]);/);
-        if (match) {
-            currentChartData = JSON.parse(match[1]);
-            updateChartRange('1y');
-        }
+        currentChartData = await loadTrendData(fund.code);
+        updateChartRange('1y');
     } catch (e) {
         alert("图表数据获取失败，可能是网络原因");
     }
@@ -495,10 +558,10 @@ function showEdit(index) {
             target_price: parseFloat(document.getElementById('f_target').value) || 0,
             buy_target_price: parseFloat(document.getElementById('f_buy_target').value) || 0,
         };
-        myFunds[index] = { ...myFunds[index], ...newF };
+        myFunds[index] = myFunds[index].code === newF.code ? { ...myFunds[index], ...newF } : newF;
         saveToStorage();
         closePanel('edit_panel');
-        fetchData();
+        refreshFunds();
     });
 
     const delBtn = document.getElementById('del_btn');
@@ -510,6 +573,7 @@ function showEdit(index) {
         if (confirm('确认删除?')) {
             myFunds.splice(index, 1);
             saveToStorage();
+            saveQuoteCache();
             closePanel('edit_panel');
             renderList();
             calcTotal();
@@ -520,7 +584,7 @@ function showEdit(index) {
 // ================== 通用事件绑定 ==================
 
 function setupEvents() {
-    document.getElementById('refresh_btn').addEventListener('click', fetchData);
+    document.getElementById('refresh_btn').addEventListener('click', refreshFunds);
     
     document.getElementById('add_btn').addEventListener('click', () => {
         const panel = document.getElementById('edit_panel');
@@ -545,7 +609,7 @@ function setupEvents() {
             });
             saveToStorage();
             closePanel('edit_panel');
-            fetchData();
+            refreshFunds();
         });
 
         document.getElementById('del_btn').style.display = 'none'; 
@@ -576,10 +640,10 @@ function calcTotal() {
         const share = parseFloat(f.share)||0;
         if(share > 0) {
             const cur = parseFloat(f.gsz)||0;
-            const last = parseFloat(f.dwjz)||0;
             const cost = parseFloat(f.cost)||0;
             tAmount += cur * share;
-            tProfitDay += (cur - last) * share;
+            const hasTodayEstimate = FundCore.isTodayEstimate(f);
+            if (hasTodayEstimate) tProfitDay += FundCore.estimateDayProfit(f, share);
             if(cost > 0) tProfitHold += (cur - cost) * share;
         }
     });
@@ -603,6 +667,26 @@ function saveToStorage() {
         buy_target_price: f.buy_target_price
     }));
     chrome.storage.local.set({ funds: cleanFunds });
+}
+
+function saveQuoteCache() {
+    const cache = {};
+    myFunds.forEach(fund => {
+        if (!fund.gsz && !fund.dwjz) return;
+        cache[fund.code] = {
+            name: fund.name || '',
+            ok: fund.ok,
+            gsz: fund.gsz || '',
+            gszzl: fund.gszzl || '',
+            gztime: fund.gztime || '',
+            dwjz: fund.dwjz || '',
+            jzrq: fund.jzrq || '',
+            _source: fund._source === 'cache' ? fund._cachedSource || 'cache' : fund._source,
+            _estimateDate: fund._estimateDate || '',
+            _updatedAt: fund._updatedAt || ''
+        };
+    });
+    return chrome.storage.local.set({ [QUOTE_CACHE_KEY]: cache });
 }
 
 function formatDate(timestamp) {

@@ -8,10 +8,11 @@
     <meta http-equiv="Expires" content="0">
     <title>基金看板 Pro</title>
     
-    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1"></script>
-    <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1"></script>
-    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+    <script defer src="chart.min.js"></script>
+    <script defer src="hammer.min.js"></script>
+    <script defer src="chartjs-plugin-zoom.min.js"></script>
+    <script defer src="fund-core.js"></script>
+    <script defer src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
     <script>
     // 自动版本更新：localStorage 版本号不一致时强制刷新
     (function(){var v='8';if(localStorage.getItem('_fv')!==v){localStorage.setItem('_fv',v);location.reload(true)}})();
@@ -65,6 +66,9 @@
         .header { background: #fff; padding: 20px 15px; position: sticky; top: 0; z-index: 10; box-shadow: 0 1px 10px rgba(0,0,0,0.05); display: flex; justify-content: space-between; align-items: flex-end; }
         .total-val { font-size: 26px; font-weight: 800; line-height: 1; }
         .profit-bar { font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 6px; margin-top: 8px; display: inline-block; }
+        #update_status { min-height: 18px; padding: 4px 12px 0; text-align: center; font-size: 11px; color: #999; background: #fff; }
+        #update_status[data-tone="ok"] { color: var(--down); }
+        #update_status[data-tone="warn"] { color: #b06000; }
         
         .list-container { padding: 12px; display: flex; flex-direction: column; gap: 12px; padding-bottom: 120px; }
         
@@ -119,6 +123,8 @@
         </div>
         <button class="btn-icon" onclick="initData()">🔄</button>
     </div>
+
+    <div id="update_status" aria-live="polite"></div>
 
     <div class="list-container" id="fund_list">
         <div style="text-align:center; padding:50px; color:#999;">正在直连数据源...</div>
@@ -190,154 +196,163 @@
     </div>
 
     <script>
+      document.addEventListener('DOMContentLoaded', () => {
         Chart.register(ChartZoom);
         const STORAGE_KEY = 'my_fund_pro_v2';
+        const QUOTE_CACHE_KEY = 'my_fund_quote_cache_v1';
+        const SINA_PROXY = 'https://myfund-sina.laidou-api.workers.dev';
+        const BATCH_FIELDS = 'FCODE,SHORTNAME,GSZ,GSZZL,GZTIME,NAV,PDATE,NAVCHGRT';
         let myFunds = JSON.parse(localStorage.getItem(STORAGE_KEY)) || [];
         let chartInstance = null;
         let currentChartData = [];
         let currentFund = null;
         let sortableInstance = null;
+        let refreshController = null;
+        let refreshGeneration = 0;
 
-        function mapFund(f, api) {
-            const gszVal = api.GSZ;
-            const navVal = api.NAV;
-            const navchg = api.NAVCHGRT;
-            let gszStr = '', dwjzStr = '';
-            if (gszVal !== null) {
-                gszStr = String(gszVal);
-                dwjzStr = navVal !== null ? String(navVal) : '';
-            } else if (navVal !== null) {
-                gszStr = String(navVal);
-                dwjzStr = (navchg !== null && navchg !== 0) ? String(navVal / (1 + navchg / 100)) : String(navVal);
-            }
-            return {
-                ...f, ok: true,
-                name: f.name || api.SHORTNAME || '',
-                gsz: gszStr,
-                gszzl: gszVal !== null ? String(api.GSZZL) : (navchg !== null ? String(navchg) : ''),
-                dwjz: dwjzStr,
-                jzrq: api.PDATE || '',
-                _active: gszVal === null
-            };
-        }
-
-        async function fetchAllFunds() {
-            if (myFunds.length === 0) return [];
-            const codes = myFunds.map(f => f.code).join(',');
-            const url = `https://fundcomapi.tiantianfunds.com/mm/newCore/FundValuationLast?FCODES=${codes}&FIELDS=FCODE,SHORTNAME,GSZ,GSZZL,NAV,PDATE,NAVCHGRT&t=${Date.now()}`;
-            try {
-                const resp = await fetch(url);
-                const json = await resp.json();
-                if (json.success && json.data) {
-                    const map = {};
-                    json.data.forEach(r => { map[r.FCODE] = r; });
-                    return myFunds.map(f => map[f.code] ? mapFund(f, map[f.code]) : { ...f, ok: false });
-                }
-            } catch(e) {
-                try {
-                    const url2 = `https://fundcomapi.eastmoney.com/mm/newCore/FundValuationLast?FCODES=${codes}&FIELDS=FCODE,SHORTNAME,GSZ,GSZZL,NAV,PDATE,NAVCHGRT&t=${Date.now()}`;
-                    const resp2 = await fetch(url2);
-                    const json2 = await resp2.json();
-                    if (json2.success && json2.data) {
-                        const map = {};
-                        json2.data.forEach(r => { map[r.FCODE] = r; });
-                        return myFunds.map(f => map[f.code] ? mapFund(f, map[f.code]) : { ...f, ok: false });
-                    }
-                } catch(e2) {}
-            }
-            return myFunds.map(f => ({ ...f, ok: false }));
-        }
-
-        async function fillSinaWeb(funds) {
-            const needSina = funds.filter(f => f.ok && f._active);
-            if (needSina.length === 0) return funds;
-
-            const tasks = needSina.map(f =>
-                fetch(`https://myfund-sina.laidou-api.workers.dev/?code=${f.code}`)
-                    .then(r => r.json())
-                    .then(d => {
-                        const data = d.result?.data;
-                        const nw = data?.networth;
-                        if (nw && nw.length > 0) {
-                            const latest = nw[nw.length - 1];
-                            return {
-                                code: f.code,
-                                gsz: latest.pre_nav,
-                                gszzl: (parseFloat(latest.growthrate) * 100).toFixed(2),
-                                gztime: latest.min_time,
-                                dwjz: data.worth,
-                                jzrq: data.worth_date
-                            };
-                        }
-                        return { code: f.code };
-                    })
-                    .catch(() => ({ code: f.code }))
-            );
-
-            const results = await Promise.all(tasks);
-            const map = {};
-            results.forEach(r => { map[r.code] = r; });
-
-            return funds.map(f => {
-                const s = map[f.code];
-                if (s && s.gsz) {
-                    return { ...f, gsz: s.gsz, gszzl: s.gszzl, gztime: s.gztime, dwjz: s.dwjz, jzrq: s.jzrq, _sinaOk: true };
-                }
-                return f;
+        function hydrateQuoteCache(funds) {
+            const cache = JSON.parse(localStorage.getItem(QUOTE_CACHE_KEY) || '{}');
+            return funds.map(fund => {
+                const quote = cache[fund.code];
+                if (!quote) return fund;
+                return {
+                    ...fund,
+                    ...quote,
+                    name: fund.name || quote.name || '',
+                    _cachedSource: quote._source,
+                    _source: 'cache'
+                };
             });
         }
 
-        async function initData() {
+        function saveQuoteCache() {
+            const cache = {};
+            myFunds.forEach(fund => {
+                if (!fund.gsz && !fund.dwjz) return;
+                cache[fund.code] = {
+                    name: fund.name || '', ok: fund.ok, gsz: fund.gsz || '',
+                    gszzl: fund.gszzl || '', gztime: fund.gztime || '',
+                    dwjz: fund.dwjz || '', jzrq: fund.jzrq || '',
+                    _source: fund._source === 'cache' ? fund._cachedSource || 'cache' : fund._source,
+                    _updatedAt: fund._updatedAt || ''
+                };
+            });
+            localStorage.setItem(QUOTE_CACHE_KEY, JSON.stringify(cache));
+        }
+
+        function setUpdateStatus(text, tone = '') {
+            const el = document.getElementById('update_status');
+            el.textContent = text;
+            el.dataset.tone = tone;
+        }
+
+        async function requestBatch(codes, signal) {
+            const minuteKey = Math.floor(Date.now() / 60000);
+            const hosts = ['fundcomapi.tiantianfunds.com', 'fundcomapi.eastmoney.com'];
+            let lastError;
+            for (const host of hosts) {
+                const url = `https://${host}/mm/newCore/FundValuationLast?FCODES=${codes}&FIELDS=${BATCH_FIELDS}&t=${minuteKey}`;
+                try {
+                    const response = await FundCore.fetchWithTimeout(url, { timeoutMs: 4000, signal, as: 'json' });
+                    if (response?.success && Array.isArray(response.data)) return response;
+                    lastError = new Error('Invalid batch response');
+                } catch (error) {
+                    if (signal.aborted) throw error;
+                    lastError = error;
+                }
+            }
+            throw lastError || new Error('Batch request failed');
+        }
+
+        async function requestLegacySinaEstimates(codes, signal, generation, initialFunds) {
+            let failures = 0;
+            let pendingFunds = initialFunds;
+            await Promise.all(codes.map(async code => {
+                try {
+                    const payload = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?code=${code}`, {
+                        timeoutMs: 9000, signal, as: 'json'
+                    });
+                    const estimate = FundCore.normalizeSinaEstimate(code, payload);
+                    if (generation !== refreshGeneration) return;
+                    const result = FundCore.mergeEstimateIntoFunds(pendingFunds, estimate);
+                    pendingFunds = result.funds;
+                    if (!result.merged) failures += 1;
+                } catch (error) {
+                    if (signal.aborted) throw error;
+                    failures += 1;
+                }
+            }));
+            return { funds: pendingFunds, failures };
+        }
+
+        async function refreshFunds() {
+            if (myFunds.length === 0) return;
+            refreshController?.abort();
+            refreshController = new AbortController();
+            const { signal } = refreshController;
+            const generation = ++refreshGeneration;
+            const codes = myFunds.map(f => f.code).join(',');
+            let partialFailure = false;
+            setUpdateStatus('正在更新…');
+
+            try {
+                const batch = await requestBatch(codes, signal);
+                if (generation !== refreshGeneration) return;
+                let pendingFunds = FundCore.mergeBatchResult(myFunds, batch);
+
+                const sinaCodes = pendingFunds.filter(f => f.ok && f._needsSina).map(f => f.code);
+                if (sinaCodes.length > 0) {
+                    try {
+                        const response = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?codes=${sinaCodes.join(',')}`, {
+                            timeoutMs: 7000, signal, as: 'response'
+                        });
+                        await FundCore.consumeNdjson(response, estimate => {
+                            if (generation !== refreshGeneration) return;
+                            if (estimate.error) {
+                                partialFailure = true;
+                                return;
+                            }
+                            const result = FundCore.mergeEstimateIntoFunds(pendingFunds, estimate);
+                            pendingFunds = result.funds;
+                            if (!result.merged) partialFailure = true;
+                        });
+                    } catch (error) {
+                        if (signal.aborted) throw error;
+                        const legacy = await requestLegacySinaEstimates(
+                            sinaCodes, signal, generation, pendingFunds
+                        );
+                        pendingFunds = legacy.funds;
+                        partialFailure = legacy.failures > 0;
+                    }
+                }
+
+                if (generation === refreshGeneration) {
+                    myFunds = pendingFunds;
+                    saveQuoteCache();
+                    render(myFunds);
+                    const now = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+                    setUpdateStatus(
+                        partialFailure ? '部分估值不可用，已保留最近可用数据' : `已更新 ${now}`,
+                        partialFailure ? 'warn' : 'ok'
+                    );
+                }
+            } catch (error) {
+                if (generation !== refreshGeneration || signal.aborted) return;
+                setUpdateStatus('更新失败，已显示缓存数据', 'warn');
+            }
+        }
+
+        function initData() {
             const listDiv = document.getElementById('fund_list');
+            myFunds = hydrateQuoteCache(JSON.parse(localStorage.getItem(STORAGE_KEY)) || []);
             if (myFunds.length === 0) {
                 listDiv.innerHTML = '<div style="text-align:center;padding:50px;color:#999">暂无持仓<br>点击右下角 + 添加</div>';
                 updateHeader(0, 0);
+                setUpdateStatus('');
                 return;
             }
-            listDiv.innerHTML = '<div style="text-align:center;padding:50px;color:#999">正在获取数据...</div>';
-
-            let statusMsg = '';
-            try {
-                myFunds = await Promise.race([
-                    fetchAllFunds(),
-                    new Promise(r => setTimeout(() => r(myFunds), 10000))
-                ]);
-            } catch(e) { statusMsg += '批量接口失败 '; }
-            try {
-                const withSina = await Promise.race([
-                    fillSinaWeb(myFunds),
-                    new Promise(r => setTimeout(() => r(myFunds), 15000))
-                ]);
-                myFunds = withSina;
-                const sinaCount = withSina.filter(f => f._sinaOk).length;
-                const activeCount = withSina.filter(f => f._active).length;
-                if (sinaCount > 0) {
-                    statusMsg = `✅ 实时估值 (${sinaCount}/${activeCount}只)`;
-                } else if (activeCount > 0) {
-                    statusMsg = `⚠️ 实时估值超时，显示昨日数据`;
-                    // 用日涨跌反推"当前价"作为兜底
-                    myFunds = myFunds.map(f => {
-                        if (f._active && !f._sinaOk) {
-                            const nav = parseFloat(f.dwjz) || 0;
-                            const chg = parseFloat(f.gszzl) || 0;
-                            return { ...f, gsz: String(nav * (1 + chg/100)), _sinaOk: false };
-                        }
-                        return f;
-                    });
-                } else {
-                    statusMsg = statusMsg || '';
-                }
-            } catch(e) { statusMsg = '⚠️ 接口异常，显示本地数据 '; }
-            
-            // 在列表顶部显示状态
-            if (statusMsg) {
-                const tip = document.createElement('div');
-                tip.style.cssText = 'text-align:center;padding:4px;font-size:11px;color:#999;background:#f9f9f9';
-                tip.innerText = statusMsg;
-                listDiv.innerHTML = '';
-                listDiv.appendChild(tip);
-            }
             render(myFunds);
+            refreshFunds();
         }
 
         function render(data) {
@@ -350,15 +365,16 @@
                 const gsz = parseFloat(item.gsz || 0); 
                 const marketVal = share * gsz;
                 const profitDay = share * (gsz - parseFloat(item.dwjz || 0));
+                const hasTodayEstimate = FundCore.isTodayEstimate(item);
                 
                 if(share > 0) {
                     totalVal += marketVal;
-                    totalProfit += profitDay;
+                    if (hasTodayEstimate) totalProfit += profitDay;
                 }
 
                 const ok = item.ok;
                 const rate = parseFloat(item.gszzl || 0);
-                const rateClr = rate > 0 ? 'up' : (rate < 0 ? 'down' : 'flat');
+                const rateClr = !hasTodayEstimate ? 'flat' : (rate > 0 ? 'up' : (rate < 0 ? 'down' : 'flat'));
                 // 今日收益颜色：根据金额正负决定
                 const profitClr = profitDay > 0 ? 'up' : (profitDay < 0 ? 'down' : 'flat');
                 
@@ -370,22 +386,25 @@
                 const sellT = parseFloat(item.target_price);
                 if (sellT > 0 && gsz >= sellT) badge += `<span class="tag bg-up border-up">🎯止盈</span>`;
                 if (buyT > 0 && gsz <= buyT) badge += `<span class="tag bg-down border-down">💰机会</span>`;
+                const sourceLabel = item._source === 'intraday' || item._source === 'sina'
+                    ? '盘中估值'
+                    : item._source === 'nav' ? '昨日净值' : item._source === 'cache' ? '缓存' : '';
 
                 const html = `
                     <div class="card ${isCleared ? 'cleared' : ''}" data-code="${item.code}" onclick="openChart(${index}, '${item.code}')">
                         <div class="card-main">
                             <div class="card-info">
                                 <div class="f-name">${item.name || item.code}</div>
-                                <div style="font-size:12px;color:#bbb">${item.code} ${isCleared ? '(已清仓)' : ''}</div>
+                                <div style="font-size:12px;color:#bbb">${item.code}${sourceLabel ? ` · ${sourceLabel}` : ''} ${isCleared ? '(已清仓)' : ''}</div>
                             </div>
-                            <div class="f-rate ${rateClr}">${ok ? sign + item.gszzl + '%' : '--'}</div>
+                            <div class="f-rate ${rateClr}">${ok && hasTodayEstimate && item.gszzl !== '' ? sign + item.gszzl + '%' : '--'}</div>
                         </div>
                         <div class="card-sub">
                             <div>
                                 ${badge}
                                 <span>市值: ${isCleared ? '--' : Math.round(marketVal)}</span>
                             </div>
-                            <div>今日: <span class="${profitClr}">${isCleared ? '--' : (profitDay>=0?'+':'') + profitDay.toFixed(1)}</span></div>
+                            <div>今日: <span class="${profitClr}">${isCleared || !hasTodayEstimate ? '--' : (profitDay>=0?'+':'') + profitDay.toFixed(1)}</span></div>
                             <div style="font-size:16px; padding:0 5px;" onclick="event.stopPropagation();showEdit(${index})">⚙</div>
                         </div>
                     </div>`;
@@ -394,20 +413,23 @@
             updateHeader(totalVal, totalProfit);
 
             if (sortableInstance) sortableInstance.destroy();
-            sortableInstance = new Sortable(listDiv, {
-                animation: 350, delay: 200, delayOnTouchOnly: true, swapThreshold: 0.65, direction: 'vertical',
-                forceFallback: true, fallbackClass: 'sortable-fallback', ghostClass: 'sortable-ghost', 
-                fallbackOnBody: true, gpuAcceleration: false,
-                onChoose: function() { if (navigator.vibrate) navigator.vibrate(50); },
-                onEnd: function (evt) {
-                    const item = evt.item;
-                    item.classList.add('animate-drop');
-                    setTimeout(() => { item.classList.remove('animate-drop'); }, 300);
-                    const dataItem = myFunds.splice(evt.oldIndex, 1)[0];
-                    myFunds.splice(evt.newIndex, 0, dataItem);
-                    localStorage.setItem(STORAGE_KEY, JSON.stringify(myFunds));
-                },
-            });
+            sortableInstance = null;
+            if (window.Sortable) {
+                sortableInstance = new Sortable(listDiv, {
+                    animation: 350, delay: 200, delayOnTouchOnly: true, swapThreshold: 0.65, direction: 'vertical',
+                    forceFallback: true, fallbackClass: 'sortable-fallback', ghostClass: 'sortable-ghost',
+                    fallbackOnBody: true, gpuAcceleration: false,
+                    onChoose: function() { if (navigator.vibrate) navigator.vibrate(50); },
+                    onEnd: function (evt) {
+                        const item = evt.item;
+                        item.classList.add('animate-drop');
+                        setTimeout(() => { item.classList.remove('animate-drop'); }, 300);
+                        const dataItem = myFunds.splice(evt.oldIndex, 1)[0];
+                        myFunds.splice(evt.newIndex, 0, dataItem);
+                        saveFundConfigs();
+                    },
+                });
+            }
         }
 
         // 【核心修复】顶部状态栏颜色
@@ -431,18 +453,44 @@
         }
 
         function fetchTrendJsonp(code) {
+            const cacheKey = FundCore.trendCacheKey(code);
+            const cached = localStorage.getItem(cacheKey);
+            if (cached) {
+                try {
+                    const parsed = JSON.parse(cached);
+                    if (Array.isArray(parsed) && parsed.length > 0) return Promise.resolve(parsed);
+                } catch (error) {
+                    localStorage.removeItem(cacheKey);
+                }
+            }
+
             return new Promise((resolve, reject) => {
                 const script = document.createElement('script');
-                script.src = `https://fund.eastmoney.com/pingzhongdata/${code}.js?t=${Date.now()}`;
+                const cleanup = () => script.remove();
+                script.src = `https://fund.eastmoney.com/pingzhongdata/${code}.js`;
                 script.onload = () => {
                     if (typeof Data_netWorthTrend !== 'undefined') {
                         const data = Data_netWorthTrend;
                         delete window.Data_netWorthTrend;
-                        document.body.removeChild(script);
+                        try {
+                            Object.keys(localStorage)
+                                .filter(key => key.startsWith(`fund_trend:${code}:`) && key !== cacheKey)
+                                .forEach(key => localStorage.removeItem(key));
+                            localStorage.setItem(cacheKey, JSON.stringify(data));
+                        } catch (error) {
+                            // Storage quota errors should not prevent chart rendering.
+                        }
+                        cleanup();
                         resolve(data);
-                    } else { reject('No Data'); }
+                    } else {
+                        cleanup();
+                        reject(new Error('No trend data'));
+                    }
                 };
-                script.onerror = () => reject('Load Error');
+                script.onerror = () => {
+                    cleanup();
+                    reject(new Error('Trend load failed'));
+                };
                 document.body.appendChild(script);
             });
         }
@@ -469,8 +517,9 @@
         }
 
         function changeRange(type) {
-            document.querySelectorAll('.time-tab').forEach(t => t.classList.remove('active'));
-            event.target.classList.add('active');
+            document.querySelectorAll('.time-tab').forEach(tab => {
+                tab.classList.toggle('active', tab.getAttribute('onclick')?.includes(`'${type}'`));
+            });
             let count = currentChartData.length;
             if (type === '1m') count = 22;
             if (type === '3m') count = 66;
@@ -555,6 +604,17 @@
             }
         }
         function closePanel(id) { document.getElementById(id).classList.remove('active'); }
+        function saveFundConfigs() {
+            const configs = myFunds.map(fund => ({
+                code: fund.code,
+                name: fund.name || '',
+                share: fund.share || 0,
+                cost: fund.cost || 0,
+                target_price: fund.target_price || 0,
+                buy_target_price: fund.buy_target_price || 0
+            }));
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(configs));
+        }
         function save() {
             const code = document.getElementById('in_code').value;
             if(!code) return alert('请输入代码');
@@ -568,19 +628,22 @@
             };
             const idx = document.getElementById('edit_idx').value;
             if (idx === "") myFunds.push(obj); else myFunds[idx] = obj;
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(myFunds));
+            saveFundConfigs();
             closePanel('edit_panel');
             initData();
         }
         function remove() {
             if(confirm('删除此基金？')) {
                 myFunds.splice(document.getElementById('edit_idx').value, 1);
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(myFunds));
+                saveFundConfigs();
+                saveQuoteCache();
                 closePanel('edit_panel');
                 initData();
             }
         }
+        Object.assign(window, { initData, openChart, changeRange, showEdit, closePanel, save, remove });
         initData();
+      });
     </script>
 </body>
 </html>
