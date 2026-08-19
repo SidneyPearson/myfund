@@ -14,10 +14,32 @@ test('extension hydrates and renders before background refresh', () => {
   assert.match(popupSource, /renderList\(\);[\s\S]*refreshFunds\(\)/);
 });
 
-test('extension consumes streamed Sina results with a legacy fallback', () => {
-  assert.match(popupSource, /FundCore\.consumeNdjson/);
-  assert.match(popupSource, /requestLegacySinaEstimates/);
-  assert.doesNotMatch(popupSource, /await fillSinaEstimates\(\)/);
+test('extension requests Sina estimates directly without the slow Worker detour', () => {
+  assert.match(popupSource, /stock\.finance\.sina\.com\.cn\/fundInfo\/api\/openapi\.php/);
+  assert.match(popupSource, /requestDirectSinaEstimates/);
+  assert.doesNotMatch(popupSource, /SINA_PROXY/);
+  assert.doesNotMatch(popupSource, /FundCore\.consumeNdjson/);
+});
+
+test('extension races Tencent and Eastmoney for listed ETF market quotes', () => {
+  assert.match(popupSource, /qt\.gtimg\.cn\/q=/);
+  assert.match(popupSource, /push2\.eastmoney\.com\/api\/qt\/ulist\.np\/get/);
+  assert.match(popupSource, /fltt=2&invt=2/);
+  assert.match(popupSource, /requestExchangeQuotes/);
+  assert.match(popupSource, /Promise\.any\(attempts\)/);
+});
+
+test('extension loads listed ETF quotes alongside the fund batch and merges once', () => {
+  assert.match(popupSource, /const exchangePromise =/);
+  assert.match(popupSource, /FundCore\.mergeExchangeQuotes/);
+  assert.match(popupSource, /case 'exchange': return '场内行情'/);
+  assert.match(popupSource, /case 'official': return '正式净值'/);
+});
+
+test('extension refreshes cleared funds while excluding them from totals', () => {
+  assert.match(popupSource, /filter\(fund => \/\^\\d\{6\}\$\/\.test\(fund\.code\)\)/);
+  assert.doesNotMatch(popupSource, /filter\(fund => \(parseFloat\(fund\.share\) \|\| 0\) > 0\)/);
+  assert.match(popupSource, /if\(share > 0\)/);
 });
 
 test('extension commits one completed refresh snapshot', () => {
@@ -25,13 +47,9 @@ test('extension commits one completed refresh snapshot', () => {
     popupSource.indexOf('async function refreshFunds()'),
     popupSource.indexOf('// ================== 列表渲染与拖拽')
   );
-  const callback = refreshSource.match(
-    /await FundCore\.consumeNdjson\(response, estimate => \{([\s\S]*?)\n\s*\}\);/
-  );
   assert.match(refreshSource, /let pendingFunds =/);
   assert.match(refreshSource, /myFunds = pendingFunds;[\s\S]*renderCurrentFunds\(\)/);
-  assert.ok(callback, 'expected the NDJSON callback');
-  assert.doesNotMatch(callback[1], /renderCurrentFunds\(\)/);
+  assert.equal((refreshSource.match(/renderCurrentFunds\(\)/g) || []).length, 1);
 });
 
 test('extension uses date-aware today estimate checks', () => {
@@ -42,16 +60,25 @@ test('extension uses date-aware today estimate checks', () => {
 test('yesterday NAV is not rendered as today intraday performance', () => {
   assert.match(popupSource, /hasTodayEstimate/);
   assert.match(popupSource, /hasTodayEstimate[^\n]*\?[^\n]*profitToday/);
+  assert.match(popupSource, /FundCore\.estimateDayProfit\(item, share\)/);
+  assert.match(popupSource, /FundCore\.estimateDayProfit\(f, share\)/);
 });
 
 test('popup includes an update status element', () => {
   assert.match(htmlSource, /id="update_status"/);
 });
 
-test('manifest permits the Worker proxy', () => {
-  assert.ok(manifest.host_permissions.includes('https://myfund-sina.laidou-api.workers.dev/*'));
+test('manifest permits direct Sina requests', () => {
+  assert.ok(manifest.host_permissions.includes('https://stock.finance.sina.com.cn/*'));
   assert.match(
     manifest.content_security_policy.extension_pages,
-    /myfund-sina\.laidou-api\.workers\.dev/
+    /stock\.finance\.sina\.com\.cn/
   );
+});
+
+test('manifest permits both listed ETF quote providers', () => {
+  assert.ok(manifest.host_permissions.includes('https://qt.gtimg.cn/*'));
+  assert.ok(manifest.host_permissions.includes('https://push2.eastmoney.com/*'));
+  assert.match(manifest.content_security_policy.extension_pages, /qt\.gtimg\.cn/);
+  assert.match(manifest.content_security_policy.extension_pages, /push2\.eastmoney\.com/);
 });

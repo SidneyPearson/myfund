@@ -7,7 +7,9 @@ let refreshController = null;
 let refreshGeneration = 0;
 
 const QUOTE_CACHE_KEY = 'fund_quote_cache_v1';
-const SINA_PROXY = 'https://myfund-sina.laidou-api.workers.dev';
+const SINA_ESTIMATE_API = 'https://stock.finance.sina.com.cn/fundInfo/api/openapi.php/FdFundService.getEstimateNetworthPic';
+const TENCENT_QUOTE_API = 'https://qt.gtimg.cn/q=';
+const EASTMONEY_QUOTE_API = 'https://push2.eastmoney.com/api/qt/ulist.np/get';
 const BATCH_FIELDS = 'FCODE,SHORTNAME,GSZZL,GZTIME,GSZ,NAV,PDATE,NAVCHGRT';
 
 // 注册插件
@@ -64,33 +66,29 @@ function renderCurrentFunds() {
 async function requestBatch(codes, signal) {
     const minuteKey = Math.floor(Date.now() / 60000);
     const hosts = ['fundcomapi.tiantianfunds.com', 'fundcomapi.eastmoney.com'];
-    let lastError;
-
-    for (const host of hosts) {
+    const attempts = hosts.map(async host => {
         const url = `https://${host}/mm/newCore/FundValuationLast?FCODES=${codes}&FIELDS=${BATCH_FIELDS}&t=${minuteKey}`;
-        try {
-            const response = await FundCore.fetchWithTimeout(url, {
-                timeoutMs: 4000,
-                signal,
-                as: 'json'
-            });
-            if (response?.success && Array.isArray(response.data)) return response;
-            lastError = new Error('Invalid batch response');
-        } catch (error) {
-            if (signal.aborted) throw error;
-            lastError = error;
+        const response = await FundCore.fetchWithTimeout(url, {
+            timeoutMs: 3500,
+            signal,
+            as: 'json'
+        });
+        if (!response?.success || !Array.isArray(response.data)) {
+            throw new Error('Invalid batch response');
         }
-    }
-    throw lastError || new Error('Batch request failed');
+        return response;
+    });
+
+    return Promise.any(attempts);
 }
 
-async function requestLegacySinaEstimates(codes, signal, generation, initialFunds) {
+async function requestDirectSinaEstimates(codes, signal, generation, initialFunds) {
     let failures = 0;
     let pendingFunds = initialFunds;
     await Promise.all(codes.map(async code => {
         try {
-            const payload = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?code=${code}`, {
-                timeoutMs: 9000,
+            const payload = await FundCore.fetchWithTimeout(`${SINA_ESTIMATE_API}?symbol=${code}`, {
+                timeoutMs: 5000,
                 signal,
                 as: 'json'
             });
@@ -107,6 +105,33 @@ async function requestLegacySinaEstimates(codes, signal, generation, initialFund
     return { funds: pendingFunds, failures };
 }
 
+async function requestExchangeQuotes(codes, signal) {
+    if (codes.length === 0) return [];
+
+    const tencentSymbols = codes.map(code => `${FundCore.exchangeMarket(code)}${code}`).join(',');
+    const eastmoneySymbols = codes.map(code => {
+        const market = FundCore.exchangeMarket(code) === 'sh' ? '1' : '0';
+        return `${market}.${code}`;
+    }).join(',');
+
+    const attempts = [
+        FundCore.fetchWithTimeout(`${TENCENT_QUOTE_API}${tencentSymbols}`, {
+            timeoutMs: 2500,
+            signal,
+            as: 'text'
+        }).then(payload => FundCore.parseTencentQuotes(payload)),
+        FundCore.fetchWithTimeout(
+            `${EASTMONEY_QUOTE_API}?fltt=2&invt=2&secids=${eastmoneySymbols}&fields=f2,f3,f12,f14,f18,f124`,
+            { timeoutMs: 2500, signal, as: 'json' }
+        ).then(payload => FundCore.normalizeEastmoneyExchangeQuotes(payload))
+    ].map(attempt => attempt.then(quotes => {
+        if (!Array.isArray(quotes) || quotes.length === 0) throw new Error('No exchange quotes');
+        return quotes;
+    }));
+
+    return Promise.any(attempts);
+}
+
 async function refreshFunds() {
     if (myFunds.length === 0) {
         return;
@@ -118,40 +143,35 @@ async function refreshFunds() {
     const generation = ++refreshGeneration;
     setUpdateStatus('正在更新…');
 
-    const codes = myFunds.map(f => f.code).join(',');
+    const quoteFunds = myFunds.filter(fund => /^\d{6}$/.test(fund.code));
+    const quoteCodes = new Set(quoteFunds.map(fund => fund.code));
+    const codes = quoteFunds.map(f => f.code).join(',');
+    const exchangeCodes = quoteFunds
+        .map(fund => fund.code)
+        .filter(code => FundCore.exchangeMarket(code));
+    const exchangePromise = requestExchangeQuotes(exchangeCodes, signal).catch(() => []);
     let partialFailure = false;
 
     try {
         const batch = await requestBatch(codes, signal);
         if (generation !== refreshGeneration) return;
-        let pendingFunds = FundCore.mergeBatchResult(myFunds, batch);
+        const refreshedFunds = FundCore.mergeBatchResult(quoteFunds, batch);
+        const refreshedByCode = new Map(refreshedFunds.map(fund => [fund.code, fund]));
+        let pendingFunds = myFunds.map(fund => refreshedByCode.get(fund.code) || fund);
 
-        const sinaCodes = pendingFunds.filter(f => f.ok && f._needsSina).map(f => f.code);
+        const exchangeQuotes = await exchangePromise;
+        if (generation !== refreshGeneration) return;
+        pendingFunds = FundCore.mergeExchangeQuotes(pendingFunds, exchangeQuotes);
+
+        const sinaCodes = pendingFunds
+            .filter(f => quoteCodes.has(f.code) && f.ok && f._needsSina)
+            .map(f => f.code);
         if (sinaCodes.length > 0) {
-            try {
-                const response = await FundCore.fetchWithTimeout(`${SINA_PROXY}/?codes=${sinaCodes.join(',')}`, {
-                    timeoutMs: 7000,
-                    signal,
-                    as: 'response'
-                });
-                await FundCore.consumeNdjson(response, estimate => {
-                    if (generation !== refreshGeneration) return;
-                    if (estimate.error) {
-                        partialFailure = true;
-                        return;
-                    }
-                    const result = FundCore.mergeEstimateIntoFunds(pendingFunds, estimate);
-                    pendingFunds = result.funds;
-                    if (!result.merged) partialFailure = true;
-                });
-            } catch (error) {
-                if (signal.aborted) throw error;
-                const legacy = await requestLegacySinaEstimates(
-                    sinaCodes, signal, generation, pendingFunds
-                );
-                pendingFunds = legacy.funds;
-                partialFailure = legacy.failures > 0;
-            }
+            const direct = await requestDirectSinaEstimates(
+                sinaCodes, signal, generation, pendingFunds
+            );
+            pendingFunds = direct.funds;
+            partialFailure = direct.failures > 0;
         }
         if (generation === refreshGeneration) {
             myFunds = pendingFunds;
@@ -205,7 +225,7 @@ function renderList() {
         const gszzl = parseFloat(item.gszzl || 0);
         const gsz = parseFloat(item.gsz || 0);
         const cost = parseFloat(item.cost) || 0;
-        const profitToday = (gsz - parseFloat(item.dwjz || 0)) * share;
+        const profitToday = FundCore.estimateDayProfit(item, share);
         const profitTotal = (gsz - cost) * share;
         
         const clr = !hasTodayEstimate ? 'flat' : (gszzl >= 0 ? 'up' : 'down');
@@ -225,9 +245,17 @@ function renderList() {
             }
         }
 
-        const sourceLabel = item._source === 'intraday' || item._source === 'sina'
-            ? '盘中估值'
-            : item._source === 'nav' ? '昨日净值' : item._source === 'cache' ? '缓存' : '';
+        const effectiveSource = item._source === 'cache' ? item._cachedSource : item._source;
+        const sourceLabel = (() => {
+            switch (effectiveSource) {
+                case 'exchange': return '场内行情';
+                case 'official': return '正式净值';
+                case 'intraday':
+                case 'sina': return '盘中估值';
+                case 'nav': return '昨日净值';
+                default: return item._source === 'cache' ? '缓存' : '';
+            }
+        })();
 
         card.innerHTML = `
             <div class="card-row">
@@ -612,11 +640,10 @@ function calcTotal() {
         const share = parseFloat(f.share)||0;
         if(share > 0) {
             const cur = parseFloat(f.gsz)||0;
-            const last = parseFloat(f.dwjz)||0;
             const cost = parseFloat(f.cost)||0;
             tAmount += cur * share;
             const hasTodayEstimate = FundCore.isTodayEstimate(f);
-            if (hasTodayEstimate) tProfitDay += (cur - last) * share;
+            if (hasTodayEstimate) tProfitDay += FundCore.estimateDayProfit(f, share);
             if(cost > 0) tProfitHold += (cur - cost) * share;
         }
     });
@@ -655,6 +682,7 @@ function saveQuoteCache() {
             dwjz: fund.dwjz || '',
             jzrq: fund.jzrq || '',
             _source: fund._source === 'cache' ? fund._cachedSource || 'cache' : fund._source,
+            _estimateDate: fund._estimateDate || '',
             _updatedAt: fund._updatedAt || ''
         };
     });
